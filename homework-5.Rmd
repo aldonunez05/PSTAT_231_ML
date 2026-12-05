@@ -1,6 +1,7 @@
 ---
 title: "Homework 5"
-author: "PSTAT 131/231"
+author: "Aldo Nunez"
+date: "2026-12-05"
 output:
     html_document:
       toc: true
@@ -13,6 +14,18 @@ knitr::opts_chunk$set(echo = TRUE, message = FALSE,
                       warning = FALSE)
 ```
 
+```{r packages}
+library(tidyverse)
+library(tidymodels)
+library(janitor)
+library(corrplot)
+library(glmnet)
+library(ranger)
+tidymodels_prefer()
+
+set.seed(231)
+```
+
 ## Homework 5
 
 For this assignment, we will be working with the file `"pokemon.csv"`, found in `/data`. The file is from Kaggle: <https://www.kaggle.com/abcsds/pokemon>.
@@ -21,15 +34,32 @@ The [Pokémon](https://www.pokemon.com/us/) franchise encompasses video games, T
 
 Each Pokémon has a [primary type](https://bulbapedia.bulbagarden.net/wiki/Type) (some even have secondary types). Based on their type, a Pokémon is strong against some types, and vulnerable to others. (Think rock, paper, scissors.) A Fire-type Pokémon, for example, is vulnerable to Water-type Pokémon, but strong against Grass-type.
 
+<!-- Image file is not in the repo; uncomment once images/ is added:
 ![Fig 1. Vulpix, a Fire-type fox Pokémon from Generation 1 (also my favorite Pokémon!) ](images/vulpix.png){width="196"}
+-->
 
 The goal of this assignment is to build a statistical learning model that can predict the **primary type** of a Pokémon based on its generation, legendary status, and six battle statistics. *This is an example of a **classification problem**, but these models can also be used for **regression problems***.
 
 Read in the file and familiarize yourself with the variables using `pokemon_codebook.txt`.
 
+**Note on tuning:** The models in Exercises 8 and 12 are tuned in a separate script, `hw5_tuning.R`, which saves the results to `hw5_results/`. This document loads those saved results so that it knits quickly. The script uses the same seed, split, folds, recipes and model specifications shown below.
+
 ### Exercise 1
 
 Install and load the `janitor` package. Use its `clean_names()` function on the Pokémon data, and save the results to work with for the rest of the assignment. What happened to the data? Why do you think `clean_names()` is useful?
+
+```{r ex1}
+pokemon_raw <- read_csv("data/Pokemon.csv")
+names(pokemon_raw)
+
+pokemon <- pokemon_raw %>%
+  clean_names()
+names(pokemon)
+```
+
+`clean_names()` only changed the column names; the values are the same. All names are now lowercase "snake case". Spaces and periods became underscores (`Type 1` → `type_1`, `Sp. Atk` → `sp_atk`, `Sp. Def` → `sp_def`), and the symbol `#` became `number`.
+
+This is useful because names with spaces or symbols, like `` `Sp. Atk` ``, need backticks every time you use them in R, which is easy to get wrong. Consistent lowercase names with no special characters are easier to type and remember, and they work well with tidyverse and tidymodels functions and formulas.
 
 ### Exercise 2
 
@@ -41,6 +71,31 @@ For this assignment, we'll handle the rarer classes by grouping them, or "lumpin
 
 Convert `type_1` and `legendary` to factors.
 
+```{r ex2-bar}
+pokemon %>%
+  ggplot(aes(x = fct_infreq(type_1))) +
+  geom_bar(fill = "steelblue") +
+  labs(x = "Primary type (type_1)", y = "Count") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+n_distinct(pokemon$type_1)
+pokemon %>% count(type_1, sort = TRUE)
+```
+
+There are **18 classes** of `type_1`. Some types have very few Pokémon. **Flying** has only 4, which is very few. **Fairy** (17), **Ice** (24), **Fighting** (27), **Steel** (27) and **Poison** (28) are also small compared to Water (112) or Normal (98).
+
+```{r ex2-lump}
+pokemon <- pokemon %>%
+  mutate(type_1 = fct_lump_n(factor(type_1), n = 6, other_level = "Other"),
+         legendary = factor(legendary),
+         generation = factor(generation))
+
+pokemon %>% count(type_1, sort = TRUE)
+```
+
+I used `fct_lump_n()` to keep the 6 most frequent types and lump every other type into `"Other"`. I also made `generation` a factor, because the recipe in Exercise 5 dummy-codes it.
+
 ### Exercise 3
 
 Perform an initial split of the data. Stratify by the outcome variable. You can choose a proportion to use. Verify that your training and test sets have the desired number of observations.
@@ -49,11 +104,45 @@ Next, use *v*-fold cross-validation on the training set. Use 5 folds. Stratify t
 
 Why do you think doing stratified sampling for cross-validation is useful?
 
+```{r ex3}
+pokemon_split <- initial_split(pokemon, prop = 0.75, strata = type_1)
+pokemon_train <- training(pokemon_split)
+pokemon_test  <- testing(pokemon_split)
+
+dim(pokemon_train)
+dim(pokemon_test)
+nrow(pokemon_train) / nrow(pokemon)
+
+pokemon_folds <- vfold_cv(pokemon_train, v = 5, strata = type_1)
+pokemon_folds
+```
+
+I used a 75/25 split stratified on `type_1`. The training set has `r nrow(pokemon_train)` observations and the test set has `r nrow(pokemon_test)`, which is about 75% and 25% of the `r nrow(pokemon)` Pokémon. (Stratification rounds within each class, so the split is not exactly 600/200.)
+
+Stratified sampling for cross-validation is useful because the classes are not balanced. If folds were drawn completely at random, one fold could get very few Pokémon of a smaller type such as Fire, and its assessment set would give an unreliable (or even undefined) one-vs-all ROC AUC for that class. Stratifying keeps the class proportions about the same in every fold and in the training set. So each fold looks like the full data, and the cross-validation estimates are more stable and less biased.
+
 ### Exercise 4
 
 Create a correlation matrix of the training set, using the `corrplot` package. *Note: You can choose how to handle the categorical variables for this plot; justify your decision(s).*
 
 What relationships, if any, do you notice?
+
+```{r ex4, fig.height=6, fig.width=6}
+pokemon_train %>%
+  select(hp, attack, defense, sp_atk, sp_def, speed, total) %>%
+  cor() %>%
+  corrplot(method = "color", type = "lower", addCoef.col = "black",
+           tl.col = "black", tl.srt = 45, diag = FALSE)
+```
+
+I only included the numeric battle stats and `total`. I left out the categorical variables (`type_1`, `type_2`, `legendary`, `generation`) and the ID variables (`number`, `name`). Pearson correlation measures linear relationships between numeric variables, so it does not make sense for unordered categories like type. `legendary` could be coded 0/1, but a correlation with a binary variable is hard to interpret. `generation` is just a release group, not a measured quantity.
+
+Relationships I notice:
+
+-   All the battle stats are **positively correlated** with each other. No correlation is negative, so stronger Pokémon tend to be stronger in many stats at once.
+-   `total` is strongly correlated with every stat (about 0.6–0.75). That is expected, because `total` is the **sum** of the six stats. This is why `total` is not used as a predictor: it is redundant.
+-   `defense` and `sp_def` are moderately correlated, and so are `sp_atk` and `sp_def`. `attack` is moderately correlated with `defense` and `hp`.
+-   `speed` and `defense` are almost uncorrelated. This makes sense, because there is a trade-off between fast, fragile Pokémon and slow, bulky ones.
 
 ### Exercise 5
 
@@ -63,11 +152,36 @@ Set up a recipe to predict `type_1` with `legendary`, `generation`, `sp_atk`, `a
 
 -   Center and scale all predictors.
 
+```{r ex5}
+pokemon_recipe <- recipe(type_1 ~ legendary + generation + sp_atk + attack +
+                           speed + defense + hp + sp_def,
+                         data = pokemon_train) %>%
+  step_dummy(legendary, generation) %>%
+  step_normalize(all_predictors())
+
+pokemon_recipe %>% prep() %>% bake(new_data = NULL) %>% head()
+```
+
 ### Exercise 6
 
 We'll be fitting and tuning an elastic net, tuning `penalty` and `mixture` (use `multinom_reg()` with the `glmnet` engine).
 
 Set up this model and workflow. Create a regular grid for `penalty` and `mixture` with 10 levels each; `mixture` should range from 0 to 1. For this assignment, let `penalty` range from 0.01 to 3 (this is on the `identity_trans()` scale; note that you'll need to specify these values in base 10 otherwise).
+
+```{r ex6}
+en_spec <- multinom_reg(penalty = tune(), mixture = tune()) %>%
+  set_engine("glmnet") %>%
+  set_mode("classification")
+
+en_wflow <- workflow() %>%
+  add_model(en_spec) %>%
+  add_recipe(pokemon_recipe)
+
+en_grid <- grid_regular(penalty(range = c(0.01, 3), trans = identity_trans()),
+                        mixture(range = c(0, 1)),
+                        levels = 10)
+en_grid
+```
 
 ### Exercise 7
 
@@ -76,6 +190,32 @@ Now set up a random forest model and workflow. Use the `ranger` engine and set `
 Create a regular grid with 8 levels each. You can choose plausible ranges for each hyperparameter. Note that `mtry` should not be smaller than 1 or larger than 8. **Explain why neither of those values would make sense.**
 
 What type of model does `mtry = 8` represent?
+
+```{r ex7}
+rf_spec <- rand_forest(mtry = tune(), trees = tune(), min_n = tune()) %>%
+  set_engine("ranger", importance = "impurity") %>%
+  set_mode("classification")
+
+rf_wflow <- workflow() %>%
+  add_model(rf_spec) %>%
+  add_recipe(pokemon_recipe)
+
+rf_grid <- grid_regular(mtry(range = c(1, 8)),
+                        trees(range = c(200, 1000)),
+                        min_n(range = c(5, 40)),
+                        levels = 8)
+nrow(rf_grid)
+```
+
+What each hyperparameter means:
+
+-   **`mtry`**: the number of predictors chosen at random as candidates at **each split** of each tree. Smaller values make the trees more different from each other (less correlated), which is what makes a random forest better than plain bagging.
+-   **`trees`**: the number of trees in the forest (the ensemble). The prediction is the majority vote (or averaged class probabilities) across all trees. More trees give more stable predictions, with diminishing returns, and they take longer to fit.
+-   **`min_n`**: the minimum number of observations a node must have for it to be split further. Larger values stop the trees earlier, so they are shallower and simpler (less variance, more bias). Smaller values grow deeper trees.
+
+The model uses **8 predictors**: `legendary`, `generation`, `sp_atk`, `attack`, `speed`, `defense`, `hp`, `sp_def`. So `mtry` must be between 1 and 8. With `mtry < 1` (that is, 0), no variables could be considered at a split, so the tree could never split. With `mtry > 8` you would be asking to sample more predictors than exist. (Strictly, after dummy coding there are 8 columns from `generation` and `legendary` plus the 6 stats. But we treat the range as the 8 original predictors, as the assignment says.)
+
+`mtry = 8` means every predictor is a candidate at every split. There is no random selection of features, so the model is **bagging** (bootstrap aggregation of decision trees), not a true random forest.
 
 ### Exercise 8
 
@@ -86,6 +226,50 @@ Fit all models to your folded data using `tune_grid()`.
 Use `autoplot()` on the results. What do you notice? Do larger or smaller values of `penalty` and `mixture` produce better ROC AUC? What about values of `min_n`, `trees`, and `mtry`?
 
 What elastic net model and what random forest model perform the best on your folded data? (What specific values of the hyperparameters resulted in the optimal ROC AUC?)
+
+The tuning code (run in `hw5_tuning.R`) was:
+
+```{r ex8-tune, eval=FALSE}
+en_tune <- tune_grid(en_wflow, resamples = pokemon_folds, grid = en_grid,
+                     metrics = metric_set(roc_auc))
+write_rds(en_tune, "hw5_results/en_tune.rds")
+
+rf_tune <- tune_grid(rf_wflow, resamples = pokemon_folds, grid = rf_grid,
+                     metrics = metric_set(roc_auc))
+write_rds(rf_tune, "hw5_results/rf_tune.rds")
+```
+
+```{r ex8-load}
+en_tune <- read_rds("hw5_results/en_tune.rds")
+rf_tune <- read_rds("hw5_results/rf_tune.rds")
+```
+
+```{r ex8-en-plot}
+autoplot(en_tune) + theme_minimal()
+```
+
+```{r ex8-rf-plot, fig.width=10, fig.height=6}
+autoplot(rf_tune) + theme_minimal()
+```
+
+```{r ex8-best}
+show_best(en_tune, metric = "roc_auc", n = 5)
+show_best(rf_tune, metric = "roc_auc", n = 5)
+
+best_en <- select_best(en_tune, metric = "roc_auc")
+best_rf <- select_best(rf_tune, metric = "roc_auc")
+best_en
+best_rf
+```
+
+**Elastic net.** Smaller values of `penalty` give better ROC AUC. The best results are all at the smallest penalty, 0.01, where the mean ROC AUC is about 0.67 for every value of `mixture`. As the penalty grows, performance drops. For larger `mixture` (closer to the lasso), it drops quickly: once `penalty` is about 0.34 or more and `mixture` is 0.33 or more, ROC AUC falls to exactly 0.5. At that point the lasso part of the penalty shrinks every coefficient to zero, so the model predicts the same class probabilities for every Pokémon, which is no better than guessing. With `mixture = 0` (ridge) coefficients are shrunk but never set to zero, so ROC AUC declines slowly (to about 0.63 at `penalty = 3`). In short, small `penalty` is better, and at large penalties a small `mixture` is better. At the optimal penalty, `mixture` barely matters.
+
+**Random forest.** All the random forests do better than the best elastic net (mean ROC AUC about 0.67–0.72 compared with 0.67). `mtry` matters most. `mtry = 1` is clearly the worst (about 0.67). Performance rises up to `mtry` of about 3–5 and then dips slightly toward `mtry = 8` (bagging). `trees` has very little effect: the lines in each panel are almost on top of each other, with only a tiny gain beyond about 300 trees. For `min_n`, small-to-moderate values (about 10–25) are slightly better than the largest values (35–40), but the differences are small.
+
+**Best models on the folds:**
+
+-   Elastic net: `penalty` = `r best_en$penalty`, `mixture` = `r best_en$mixture` (mean ROC AUC $\approx$ `r round(show_best(en_tune, metric = "roc_auc", n = 1)$mean, 3)`). This is the lasso end, but almost every `mixture` value at `penalty = 0.01` is within one standard error of it.
+-   Random forest: `mtry` = `r best_rf$mtry`, `trees` = `r best_rf$trees`, `min_n` = `r best_rf$min_n` (mean ROC AUC $\approx$ `r round(show_best(rf_tune, metric = "roc_auc", n = 1)$mean, 3)`).
 
 ### Exercise 9
 
@@ -103,11 +287,83 @@ Using the testing set:
 
 -   Make a heat map of the confusion matrix.
 
+```{r ex9-fit}
+rf_final_wflow <- finalize_workflow(rf_wflow, best_rf)
+rf_final_fit <- fit(rf_final_wflow, data = pokemon_train)
+```
+
+```{r ex9-vip}
+rf_engine <- extract_fit_engine(rf_final_fit)
+
+if (requireNamespace("vip", quietly = TRUE)) {
+  vip::vip(rf_engine, num_features = 15) + theme_minimal()
+} else {
+  # Same plot vip() draws: ranger's impurity-based importance scores
+  tibble(Variable = names(rf_engine$variable.importance),
+         Importance = rf_engine$variable.importance) %>%
+    ggplot(aes(x = Importance, y = fct_reorder(Variable, Importance))) +
+    geom_col(fill = "steelblue") +
+    labs(y = NULL, x = "Importance (impurity)") +
+    theme_minimal()
+}
+```
+
+*(`vip` was not available for this R version, so the code draws the same plot from the forest's stored `variable.importance`. These are the impurity-based importances that `vip()` would show.)*
+
+The **most useful** variables are the battle stats. `sp_atk` is the most important, followed by `attack` and `speed`, and then `hp`, `defense` and `sp_def`, which are close together. The **least useful** variables are the `generation` dummies and `legendary`, all far below the stats.
+
+This is mostly what I expected. Types differ in their stat profiles (for example, Psychic Pokémon tend to have high special attack, Normal Pokémon high HP, and Bug Pokémon low stats overall), so the stats should carry most of the information. Generation and legendary status are not really connected to type. Part of the gap also comes from how impurity importance works: continuous variables offer many possible split points, while each 0/1 dummy offers only one. That makes binary variables look less important. Legendary status is also rare (only about 8% of Pokémon), so it can help in only a few splits.
+
+```{r ex9-test}
+rf_test_preds <- augment(rf_final_fit, new_data = pokemon_test)
+
+rf_test_preds %>%
+  roc_auc(truth = type_1, starts_with(".pred_"), -.pred_class)
+```
+
+```{r ex9-roc, fig.width=9, fig.height=6}
+rf_test_preds %>%
+  roc_curve(truth = type_1, starts_with(".pred_"), -.pred_class) %>%
+  autoplot()
+```
+
+```{r ex9-conf}
+rf_test_preds %>%
+  conf_mat(truth = type_1, estimate = .pred_class) %>%
+  autoplot(type = "heatmap")
+```
+
 ### Exercise 10
 
 How did your best random forest model do on the testing set?
 
 Which Pokemon types is the model best at predicting, and which is it worst at? (Do you have any ideas why this might be?)
+
+```{r ex10}
+# One-vs-all ROC AUC for each type
+tibble(type = levels(rf_test_preds$type_1)) %>%
+  mutate(n_test = map_int(type, ~ sum(rf_test_preds$type_1 == .x)),
+         roc_auc = map_dbl(type, ~ roc_auc_vec(
+           truth = factor(rf_test_preds$type_1 == .x, levels = c(TRUE, FALSE)),
+           estimate = rf_test_preds[[paste0(".pred_", .x)]])),
+         sensitivity = map_dbl(type, ~ mean(
+           rf_test_preds$.pred_class[rf_test_preds$type_1 == .x] == .x))) %>%
+  arrange(desc(roc_auc))
+
+rf_test_preds %>%
+  accuracy(truth = type_1, estimate = .pred_class)
+```
+
+The best random forest did only **moderately** on the testing set. Its overall (Hand–Till) ROC AUC was about **0.67**, a bit below its cross-validated value of about 0.72. Its accuracy was about **45%**. That is better than random guessing among 7 classes (about 14%), but almost the same as always predicting `"Other"` (90 of 201 test Pokémon, about 45%). The confusion matrix shows that the model predicts "Other" for most Pokémon. It never correctly predicts a Bug, Fire or Grass type.
+
+By one-vs-all ROC AUC, the model is **best** at **Psychic** ($\approx$ 0.83), followed by **Normal** ($\approx$ 0.78) and **Fire** ($\approx$ 0.78). It is **worst** at **Grass** ($\approx$ 0.53, barely better than chance), **Bug** ($\approx$ 0.59) and **Other** ($\approx$ 0.61).
+
+Why this might be:
+
+-   **Psychic and Normal have distinctive stat profiles.** Psychic Pokémon tend to have high special attack and special defense but low physical attack and defense. Normal types tend to have high HP and fairly average, balanced stats. These patterns are easy to separate with splits on the stats. Fire types also have a recognizable profile (high `sp_atk` and `attack`), so they get a decent AUC. But because they are a small class, the model ranks them well yet almost never predicts "Fire" as the top class.
+-   **Grass and Bug overlap with many other types.** Their stats are middle-of-the-road, and Bug types are mostly weak early-game Pokémon that look like the weak members of many other types.
+-   **"Other" is a mix of 12 different types** (Dragon, Steel, Electric, Rock, and so on) with very different stat profiles. So it has no single pattern to learn. Because it is by far the largest class, it pulls in most of the predictions.
+-   More generally, type is mostly a design choice and is only loosely tied to battle stats, so it is hard to predict from stats alone.
 
 ## For 231 Students
 
@@ -115,6 +371,100 @@ Which Pokemon types is the model best at predicting, and which is it worst at? (
 
 In the 2020-2021 season, Stephen Curry, an NBA basketball player, made 337 out of 801 three point shot attempts (42.1%). Use bootstrap resampling on a sequence of 337 1's (makes) and 464 0's (misses). For each bootstrap sample, compute and save the sample mean (e.g. bootstrap FG% for the player). Use 1000 bootstrap samples to plot a histogram of those values. Compute the 99% bootstrap confidence interval for Stephen Curry's "true" end-of-season FG% using the quantile function in R. Print the endpoints of this interval.
 
+```{r ex11}
+set.seed(231)
+shots <- c(rep(1, 337), rep(0, 464))
+
+boot_fg <- replicate(1000, mean(sample(shots, size = length(shots), replace = TRUE)))
+
+tibble(fg = boot_fg) %>%
+  ggplot(aes(x = fg)) +
+  geom_histogram(bins = 30, fill = "steelblue", color = "white") +
+  geom_vline(xintercept = mean(shots), linetype = "dashed") +
+  labs(x = "Bootstrap 3PT FG%", y = "Count",
+       title = "1000 bootstrap samples of Stephen Curry's 3PT FG%") +
+  theme_minimal()
+
+ci_99 <- quantile(boot_fg, probs = c(0.005, 0.995))
+ci_99
+```
+
+The bootstrap distribution is roughly normal and centered on the observed 42.1%, with a standard deviation of about 1.7 percentage points. The 99% bootstrap percentile confidence interval for Curry's "true" 3-point FG% is
+
+**[`r round(ci_99[1], 4)`, `r round(ci_99[2], 4)`]**, or about **`r round(100 * ci_99[1], 1)`% to `r round(100 * ci_99[2], 1)`%**.
+
 ### Exercise 12
 
 Using the `abalone.txt` data from previous assignments, fit and tune a **random forest** model to predict `age`. Use stratified cross-validation and select ranges for `mtry`, `min_n`, and `trees`. Present your results. What was your final chosen model's **RMSE** on your testing set?
+
+```{r ex12-setup}
+set.seed(231)
+
+abalone <- read_csv("data/abalone.csv") %>%
+  mutate(age = rings + 1.5) %>%
+  select(-rings)   # rings determines age exactly, so it can't be a predictor
+
+abalone_split <- initial_split(abalone, prop = 0.75, strata = age)
+abalone_train <- training(abalone_split)
+abalone_test  <- testing(abalone_split)
+abalone_folds <- vfold_cv(abalone_train, v = 5, strata = age)
+
+abalone_recipe <- recipe(age ~ ., data = abalone_train) %>%
+  step_dummy(all_nominal_predictors()) %>%
+  step_normalize(all_predictors())
+
+ab_rf_spec <- rand_forest(mtry = tune(), trees = tune(), min_n = tune()) %>%
+  set_engine("ranger") %>%
+  set_mode("regression")
+
+ab_rf_wflow <- workflow() %>%
+  add_model(ab_rf_spec) %>%
+  add_recipe(abalone_recipe)
+
+ab_rf_grid <- grid_regular(mtry(range = c(1, 8)),
+                           trees(range = c(100, 600)),
+                           min_n(range = c(5, 40)),
+                           levels = c(mtry = 8, trees = 3, min_n = 4))
+```
+
+The tuning (run in `hw5_tuning.R`) was:
+
+```{r ex12-tune, eval=FALSE}
+ab_rf_tune <- tune_grid(ab_rf_wflow, resamples = abalone_folds, grid = ab_rf_grid,
+                        metrics = metric_set(rmse, rsq))
+write_rds(ab_rf_tune, "hw5_results/ab_rf_tune.rds")
+```
+
+```{r ex12-results, fig.width=10, fig.height=6}
+ab_rf_tune <- read_rds("hw5_results/ab_rf_tune.rds")
+
+autoplot(ab_rf_tune) + theme_minimal()
+
+show_best(ab_rf_tune, metric = "rmse", n = 5)
+best_ab_rf <- select_best(ab_rf_tune, metric = "rmse")
+best_ab_rf
+```
+
+```{r ex12-final}
+ab_rf_final_fit <- finalize_workflow(ab_rf_wflow, best_ab_rf) %>%
+  fit(data = abalone_train)
+
+ab_test_preds <- augment(ab_rf_final_fit, new_data = abalone_test)
+
+ab_test_preds %>%
+  metrics(truth = age, estimate = .pred)
+
+ab_test_preds %>%
+  ggplot(aes(x = age, y = .pred)) +
+  geom_point(alpha = 0.3) +
+  geom_abline(linetype = "dashed") +
+  coord_obs_pred() +
+  labs(x = "Observed age", y = "Predicted age") +
+  theme_minimal()
+```
+
+I reused the setup from Homework 2: `age = rings + 1.5`, `rings` dropped, a 75/25 split stratified on `age`, and 5-fold cross-validation stratified on `age`. The recipe uses all other predictors, with `type` dummy-coded and all predictors normalized. After dummy coding there are 9 predictor columns, so I let `mtry` range from 1 to 8 (8 levels). I used `trees` from 100 to 600 (3 levels) and `min_n` from 5 to 40 (4 levels), for 96 candidate models.
+
+**Results.** `mtry` matters most. `mtry = 1` is clearly worse (cross-validated RMSE $\approx$ 2.3), while `mtry` of about 3–5 is best ($\approx$ 2.15). Larger `min_n` (bigger leaves, smoother predictions) is slightly better than `min_n = 5`. The number of trees makes very little difference in this range. Many settings are tied at about 2.15 cross-validated RMSE. The best was `mtry` = `r best_ab_rf$mtry`, `trees` = `r best_ab_rf$trees`, `min_n` = `r best_ab_rf$min_n`.
+
+**Test performance.** Refit on the full training set, the final random forest has a **testing RMSE of about `r round(rmse_vec(ab_test_preds$age, ab_test_preds$.pred), 2)` years** (R² $\approx$ `r round(rsq_vec(ab_test_preds$age, ab_test_preds$.pred), 2)`). This is close to the cross-validated estimate, so the model does not seem to be overfit. The observed-vs-predicted plot shows that the model predicts young and middle-aged abalone well. It underpredicts the oldest abalone, because the physical measurements level off as abalone age.
