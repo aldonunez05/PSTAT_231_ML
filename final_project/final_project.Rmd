@@ -11,11 +11,24 @@ output:
     number_sections: true
     code_folding: show
     theme: flatly
+  pdf_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    highlight: tango
+    latex_engine: xelatex
+geometry: margin=1in
+header-includes:
+  - \usepackage{fvextra}
+  - \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,commandchars=\\\{\}}
+  - \fvset{breaklines}
 ---
 
 ```{r setup, include = FALSE}
 knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
                       fig.width = 8, fig.height = 4.8, fig.align = "center")
+# In the PDF, scale every figure to the text width
+if (knitr::is_latex_output()) knitr::opts_chunk$set(out.width = "100%")
 ```
 
 ```{r packages}
