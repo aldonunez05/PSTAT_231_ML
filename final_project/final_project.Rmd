@@ -1,0 +1,1076 @@
+---
+title: "Spotting Scams: Predicting Fraudulent Job Postings"
+subtitle: "PSTAT 231 Final Project"
+author: "Aldo Nunez"
+date: "December 2026"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    number_sections: true
+    code_folding: show
+    theme: flatly
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 8, fig.height = 4.8, fig.align = "center")
+```
+
+```{r packages}
+library(tidyverse)
+library(tidymodels)
+library(themis)
+library(corrplot)
+library(knitr)
+library(patchwork)
+tidymodels_prefer()
+
+# Colors used for the outcome in every plot
+col_real <- "#257de0"   # blue
+col_fake <- "#f47230"   # orange
+outcome_cols <- c(Real = col_real, Fake = col_fake)
+theme_set(theme_minimal(base_size = 12) +
+            theme(panel.grid.minor = element_blank(),
+                  plot.title = element_text(face = "bold")))
+```
+
+**A note on how this document is built.** Tuning five models over thousands of
+postings takes a while, so the fitting is done in a separate script,
+`final_project_tuning.R`, which saves its results to `final_project_results/`.
+This report loads those saved results so it knits in seconds. All cleaning and
+feature engineering lives in `final_project_prep.R`, which both files use, so
+the data here is the same data the models saw. Every model-fitting step is
+shown below exactly as it appears in the script.
+
+# Introduction
+
+## The problem: job scams
+
+Online job boards make it easy for anyone to post a job, including scammers.
+Fake postings are used to collect personal information (Social Security numbers,
+bank details, copies of IDs), to charge "training" or "equipment" fees, or to
+recruit people into money-laundering schemes disguised as "payment processing"
+jobs. People who are actively looking for work, often under financial pressure,
+are the target. Job boards therefore have a strong interest in flagging
+suspicious postings automatically, before a human moderator or a job seeker
+ever sees them.
+
+## The data
+
+I use the **Employment Scam Aegean Dataset (EMSCAD)**, released by the
+Laboratory of Information & Communication Systems Security at the University of
+the Aegean and posted to Kaggle by Shivam Bansal as
+[*Real / Fake Job Posting Prediction*](https://www.kaggle.com/datasets/shivamb/real-or-fake-fake-jobposting-prediction).
+It contains about 18,000 job ads published between 2012 and 2014. Each posting
+was labeled by hand as legitimate or fraudulent.
+
+Each posting has:
+
+| Type | Variables |
+|---|---|
+| Outcome | `fraudulent` (real or fake) |
+| Binary flags | `telecommuting`, `has_company_logo`, `has_questions` |
+| Categorical | `employment_type`, `required_experience`, `required_education`, `industry`, `function`, `department`, `location` |
+| Semi-structured text | `title`, `salary_range` (e.g. "50000-65000") |
+| Free text | `company_profile`, `description`, `requirements`, `benefits` |
+
+## Research questions
+
+1. **Prediction.** Using only what is visible in a posting (its text and
+   metadata), can a model tell fraudulent postings from real ones on postings
+   it has never seen?
+2. **Description.** Which characteristics of a posting are the strongest
+   warning signs of fraud?
+
+This is a **binary classification** problem. Its main difficulty is that only
+about 1 in 20 postings is fake, which affects nearly every choice below: the
+metrics, the data split, and how the models are trained.
+
+## Roadmap
+
+Section 2 cleans the data and turns the text into numeric predictors. Section 3
+explores the data. Section 4 explains how the data is split and how
+cross-validation works. Section 5 fits and tunes five kinds of models. Section 6
+evaluates the best one on the held-out test set. Section 7 concludes.
+
+# Data Cleaning and Feature Engineering
+
+## Loading the data
+
+```{r load}
+source("final_project_prep.R")
+
+raw <- read_csv("fake_job_postings.csv", na = c("", "NA"), show_col_types = FALSE)
+jobs <- load_jobs("fake_job_postings.csv")
+
+c(raw_rows = nrow(raw), after_dedup = nrow(jobs), columns_after = ncol(jobs))
+```
+
+The raw file has `r format(nrow(raw), big.mark = ",")` postings. Of these,
+`r nrow(raw) - nrow(jobs)` are exact re-posts: identical to another posting in
+every column except the ID. I removed them. If one copy ended up in the
+training data and another in the test data, the model would be "tested" on
+postings it had already seen, and its test score would be too optimistic.
+That leaves `r format(nrow(jobs), big.mark = ",")` postings.
+
+## Missing data
+
+Many fields are often left blank:
+
+```{r missing-plot, fig.height = 4.2}
+missing_tbl <- raw %>%
+  summarise(across(-job_id, ~ mean(is.na(.)) * 100)) %>%
+  pivot_longer(everything(), names_to = "variable", values_to = "pct_missing") %>%
+  filter(pct_missing > 0)
+
+ggplot(missing_tbl, aes(x = pct_missing, y = reorder(variable, pct_missing))) +
+  geom_col(fill = col_real, width = 0.7) +
+  geom_text(aes(label = sprintf("%.0f%%", pct_missing)), hjust = -0.2, size = 3.3) +
+  scale_x_continuous(limits = c(0, 100), expand = c(0, 0)) +
+  labs(x = "Percent of postings missing this field", y = NULL,
+       title = "Most fields are blank in a large share of postings")
+```
+
+Dropping incomplete rows would throw away almost all of the data, since
+`salary_range` alone is missing 84% of the time. More importantly, *whether* a
+field is blank is itself informative. A real company usually describes itself,
+and a scammer often doesn't bother (see the EDA below). So rather than imputing
+or dropping, I kept the missingness as information:
+
+* **Categorical fields** (`employment_type`, `required_experience`,
+  `required_education`, `industry`, `function`): a missing value becomes its own
+  category, `"Not listed"`.
+* **Free-text fields**: I created a 0/1 indicator for whether the field is
+  filled in (`has_company_profile`, `has_requirements`, `has_benefits`,
+  `has_salary`, `has_department`) and a word count, which is 0 when the field is
+  blank.
+* **`location`**: only the country is kept (the city/state level has thousands
+  of rare values). Missing becomes `"Unknown"`.
+
+## Turning text into predictors
+
+Most models can't read text directly, so I summarized each posting's text with
+simple numeric features:
+
+| Feature(s) | Meaning |
+|---|---|
+| `title_words`, `profile_words`, `description_words`, `requirements_words`, `benefits_words` | word counts of each text field |
+| `n_urls` | number of links in the description |
+| `has_email`, `has_phone` | whether an email address or phone number appears in the text (the dataset replaces these with tokens such as `#EMAIL_...#`) |
+| `kw_earn`, `kw_cash`, `kw_money`, `kw_home`, `kw_data_entry`, `kw_no_exp`, `kw_weekly`, `kw_immediately` | whether the posting uses typical scam language: "earn", "cash", "money", "work from home", "data entry", "no experience", "weekly / per week", "immediately / apply now / urgent" |
+
+I wrote the keyword list down *before* checking how often each word appears in
+fake versus real postings. That way the list was not chosen by looking at the
+answers.
+
+In total there are **`r length(predictor_vars)` predictors**. Here is one
+posting with its engineered features:
+
+```{r example-row}
+jobs %>%
+  select(title, fraudulent, all_of(predictor_vars)) %>%
+  slice(1) %>%
+  mutate(across(everything(), as.character)) %>%
+  pivot_longer(everything(), names_to = "feature", values_to = "value") %>%
+  kable()
+```
+
+# Exploratory Data Analysis
+
+To keep the test set completely unseen, all of the exploration below uses
+**only the training data** (the 75% of postings used to fit models, defined
+in Section 4).
+
+```{r eda-data}
+jobs_split <- read_rds("final_project_results/jobs_split.rds")
+jobs_train <- training(jobs_split)
+jobs_test  <- testing(jobs_split)
+
+eda <- jobs %>% semi_join(jobs_train, by = "job_id")
+nrow(eda)
+```
+
+## How rare is fraud?
+
+```{r outcome-plot, fig.height = 3.2}
+eda %>%
+  count(fraudulent) %>%
+  mutate(pct = n / sum(n)) %>%
+  ggplot(aes(x = n, y = fraudulent, fill = fraudulent)) +
+  geom_col(width = 0.6, show.legend = FALSE) +
+  geom_text(aes(label = sprintf("%s  (%.1f%%)", format(n, big.mark = ","), 100 * pct)),
+            hjust = -0.1, size = 3.8) +
+  scale_fill_manual(values = outcome_cols) +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.25))) +
+  labs(x = "Number of postings", y = NULL,
+       title = "Only about 1 in 20 postings is fraudulent")
+```
+
+The outcome is **heavily imbalanced**. This has three consequences:
+
+* **Accuracy is misleading.** A "model" that calls every posting real is about
+  95% accurate and completely useless. I compare models mainly by **ROC AUC**
+  (explained in Section 4) and also report **PR AUC**, sensitivity, and
+  specificity.
+* **Splits must be stratified**, so that every subset of the data keeps the
+  same 5% fraud rate.
+* **Models may ignore the rare class.** To counter this I *up-sample* the fake
+  postings while training (Section 4.3).
+
+## Missing information is a red flag
+
+```{r presence-plot, fig.height = 4.6}
+presence_vars <- c(has_company_logo = "Company logo",
+                   has_company_profile = "Company profile",
+                   has_requirements = "Requirements",
+                   has_benefits = "Benefits",
+                   has_salary = "Salary range",
+                   has_department = "Department",
+                   has_questions = "Screening questions")
+
+presence <- eda %>%
+  select(fraudulent, all_of(names(presence_vars))) %>%
+  pivot_longer(-fraudulent, names_to = "field", values_to = "present") %>%
+  group_by(field, present) %>%
+  summarise(fraud_rate = mean(fraudulent == "Fake"), n = n(), .groups = "drop") %>%
+  mutate(field = presence_vars[field],
+         present = if_else(present == 1, "Included", "Missing"))
+
+overall_rate <- mean(eda$fraudulent == "Fake")
+
+ggplot(presence, aes(x = fraud_rate, y = reorder(field, fraud_rate),
+                     colour = present)) +
+  geom_vline(xintercept = overall_rate, linetype = "dashed", colour = "grey55") +
+  geom_line(aes(group = field), colour = "grey80", linewidth = 1) +
+  geom_point(size = 3.5) +
+  annotate("text", x = overall_rate, y = 0.5, label = "overall rate",
+           hjust = -0.1, size = 3.2, colour = "grey40") +
+  scale_colour_manual(values = c(Included = col_real, Missing = col_fake)) +
+  scale_x_continuous(labels = scales::percent) +
+  labs(x = "Fraud rate", y = NULL, colour = "Field is",
+       title = "Missing company information is a red flag")
+```
+
+The fields that describe the *company* matter most. A posting without a
+company logo or company profile is far more likely to be fake. Without a
+profile it is roughly
+`r with(filter(presence, field == "Company profile"), round(fraud_rate[present == "Missing"] / fraud_rate[present == "Included"]))`
+times as likely to be fake as one with a profile. This makes sense, since a
+scammer has no real company to describe. Missing screening questions is a
+weaker warning sign, and missing requirements or benefits make almost no
+difference. Two fields go the other way: postings that *list* a salary or a
+department are more often fake. A made-up but attractive pay figure is
+useful bait, so "more information = more trustworthy" holds only for
+information about the company.
+
+## Remote work, logos, and screening questions together
+
+```{r combo-table}
+eda %>%
+  mutate(across(c(has_company_logo, has_questions, telecommuting),
+                ~ if_else(. == 1, "Yes", "No"))) %>%
+  group_by(has_company_logo, has_questions, telecommuting) %>%
+  summarise(postings = n(), fraud_rate = mean(fraudulent == "Fake"),
+            .groups = "drop") %>%
+  arrange(desc(fraud_rate)) %>%
+  mutate(fraud_rate = scales::percent(fraud_rate, accuracy = 0.1)) %>%
+  kable(col.names = c("Logo", "Screening questions", "Remote", "Postings", "Fraud rate"),
+        align = "cccrr")
+```
+
+Combining the three binary flags shows that they interact. The riskiest
+combination is a remote job with no company logo and no screening questions:
+about 1 in 4 is fake, five times the baseline. Remote work alone is not
+suspicious. A remote posting *with* a logo and screening questions is fake
+less than 2% of the time. Every combination without a logo has a fraud rate
+above the 5% baseline, and the logo is the single most protective flag. In
+the memo I suspected that "remote, no questions" would be a scam pattern. That
+holds, and it is strongest when there is no logo either.
+
+## Industry and job function
+
+```{r category-plot, fig.height = 6.5}
+rate_by <- function(data, var, label, min_n = 60) {
+  data %>%
+    filter({{ var }} != "Not listed") %>%
+    group_by(level = {{ var }}) %>%
+    summarise(n = n(), fraud_rate = mean(fraudulent == "Fake")) %>%
+    filter(n >= min_n) %>%
+    slice_max(fraud_rate, n = 10) %>%
+    mutate(variable = label)
+}
+
+bind_rows(rate_by(eda, industry, "Industry"),
+          rate_by(eda, job_function, "Job function")) %>%
+  # make labels unique per panel so each panel sorts on its own
+  mutate(key = reorder(paste(level, variable, sep = "__"), fraud_rate)) %>%
+  ggplot(aes(x = fraud_rate, y = key)) +
+  geom_col(fill = col_fake, width = 0.7) +
+  geom_vline(xintercept = overall_rate, linetype = "dashed", colour = "grey30") +
+  scale_y_discrete(labels = function(x) sub("__.*$", "", x)) +
+  geom_text(aes(label = paste0("n=", n)), hjust = -0.15, size = 3, colour = "grey30") +
+  facet_wrap(~ variable, ncol = 1, scales = "free_y") +
+  scale_x_continuous(labels = scales::percent, expand = expansion(mult = c(0, 0.15))) +
+  labs(x = "Fraud rate (dashed line = overall rate)", y = NULL,
+       title = "Fraud is concentrated in a few industries and roles",
+       subtitle = "Ten highest fraud rates among levels with at least 60 training postings")
+```
+
+Fraud is far from evenly spread. **Oil & Energy** and **Accounting** postings
+are fake more than a third of the time, and **Administrative** and
+**Accounting/Auditing** roles also stand out. These are the industries and
+roles where a scam can plausibly promise high pay (oil-field jobs) or easy,
+remote-friendly work (administrative and bookkeeping tasks). Large industries
+such as computer software and the internet have almost no fraud (not shown,
+since the plot lists only the highest rates).
+
+## Where are the scams?
+
+```{r country-plot, fig.height = 4}
+eda %>%
+  group_by(country) %>%
+  summarise(n = n(), fake = sum(fraudulent == "Fake")) %>%
+  slice_max(n, n = 10) %>%
+  mutate(fraud_rate = fake / n) %>%
+  ggplot(aes(x = fraud_rate, y = reorder(country, n))) +
+  geom_col(fill = col_fake, width = 0.7) +
+  geom_text(aes(label = sprintf("%s postings", format(n, big.mark = ","))),
+            hjust = -0.1, size = 3, colour = "grey30") +
+  scale_x_continuous(labels = scales::percent, expand = expansion(mult = c(0, 0.35))) +
+  labs(x = "Fraud rate", y = "Country (ordered by number of postings)",
+       title = "Most fake postings target the US and Australia")
+```
+
+Most postings are from the US, which also has an above-average fraud rate.
+Australia is small but has the highest rate among the top ten countries,
+around 1 in 6. Greece, Germany, New Zealand, and the Philippines have no fake
+postings at all in the training data. Part of this
+probably reflects which companies used the job board, not scam behavior
+itself, which is a reminder that the dataset comes from a single source.
+
+## Length of the text
+
+```{r length-plot, fig.height = 5.2}
+eda %>%
+  select(fraudulent, profile_words, description_words, requirements_words, benefits_words) %>%
+  pivot_longer(-fraudulent, names_to = "field", values_to = "words") %>%
+  mutate(field = str_remove(field, "_words") %>% str_to_sentence()) %>%
+  ggplot(aes(x = words + 1, fill = fraudulent, colour = fraudulent)) +
+  geom_density(alpha = 0.25, linewidth = 0.8, adjust = 1.2) +
+  facet_wrap(~ field, scales = "free_y") +
+  scale_x_log10(labels = scales::comma) +
+  scale_fill_manual(values = outcome_cols) +
+  scale_colour_manual(values = outcome_cols) +
+  labs(x = "Word count + 1 (log scale)", y = "Density", fill = NULL, colour = NULL,
+       title = "Fake postings are shorter, mostly because they skip the company profile") +
+  theme(legend.position = "top")
+```
+
+The clearest difference is in the company profile. A large spike of fake
+postings sits at zero words: about two thirds of fake postings have no
+company profile, compared with about one in six real postings. Fake
+descriptions are only slightly shorter (median about 115 words, against about
+150 for real postings).
+Because these counts are very right-skewed, the models use their logarithm.
+
+## Scam keywords
+
+```{r keyword-plot, fig.height = 4.2}
+kw_labels <- c(kw_earn = "\"earn\"", kw_cash = "\"cash\"", kw_money = "\"money\"",
+               kw_home = "\"work from home\"", kw_data_entry = "\"data entry\"",
+               kw_no_exp = "\"no experience\"", kw_weekly = "\"weekly\"",
+               kw_immediately = "\"immediately / urgent\"",
+               has_email = "email address", has_phone = "phone number")
+
+eda %>%
+  select(fraudulent, all_of(names(kw_labels))) %>%
+  pivot_longer(-fraudulent) %>%
+  group_by(name, fraudulent) %>%
+  summarise(share = mean(value), .groups = "drop") %>%
+  mutate(name = kw_labels[name]) %>%
+  ggplot(aes(x = share, y = reorder(name, share), fill = fraudulent)) +
+  geom_col(position = position_dodge(width = 0.75), width = 0.7) +
+  scale_fill_manual(values = outcome_cols) +
+  scale_x_continuous(labels = scales::percent) +
+  labs(x = "Share of postings containing it", y = NULL, fill = NULL,
+       title = "Scam language is much more common in fake postings") +
+  theme(legend.position = "top")
+```
+
+Every keyword is more common in fake postings, some dramatically so. "Data
+entry", "work from home", and "earn" appear in fake postings at roughly
+`r round(with(eda, mean(kw_data_entry[fraudulent == "Fake"]) / mean(kw_data_entry[fraudulent == "Real"])))`,
+`r round(with(eda, mean(kw_home[fraudulent == "Fake"]) / mean(kw_home[fraudulent == "Real"])))`,
+and
+`r round(with(eda, mean(kw_earn[fraudulent == "Fake"]) / mean(kw_earn[fraudulent == "Real"])))`
+times the rate in real ones. Including an email address or phone number in the
+ad, which moves the conversation off the job board, is also roughly three
+times as common in fake postings. "Weekly" and "immediately" differ much less
+between the two classes, so I expect them to matter little.
+
+## Correlation among numeric predictors
+
+```{r corrplot, fig.height = 7.5, fig.width = 8}
+eda %>%
+  select(where(is.numeric), -job_id) %>%
+  mutate(fake = as.integer(eda$fraudulent == "Fake")) %>%
+  cor() %>%
+  corrplot(method = "color", type = "lower", diag = FALSE, tl.col = "black",
+           tl.cex = 0.75, col = COL2("RdBu", 200), addgrid.col = "white")
+```
+
+The last row (`fake`) shows each predictor's correlation with fraud. None is
+large on its own (the strongest are the logo and company-profile indicators at
+about −0.25 and −0.28, and the "data entry" keyword at about +0.24), which suggests the models will need to combine many weak signals.
+Among the predictors, each presence indicator correlates clearly with its own
+word count (`has_company_profile` with `profile_words`, for example), since a
+missing field has 0 words. `has_company_logo` and `has_company_profile` are
+also related, because established companies tend to fill in both. These
+correlations are a reason to prefer regularized regression (elastic net) and
+tree-based methods over ordinary logistic regression, which can become unstable
+when predictors overlap this much.
+
+# Data Splitting and Cross-Validation
+
+## Training and test sets
+
+A model should be judged on data it did not learn from, since it can always
+look good on data it has memorized. So before fitting anything, I split the
+postings at random into two parts:
+
+* a **training set** (75%), used for all model fitting, tuning, and
+  exploration, and
+* a **test set** (25%), set aside and used **only once**, at the very end, to
+  estimate how the chosen model would do on new postings.
+
+The split is **stratified** on the outcome. The data is split separately within
+the fake and the real postings, so both sets have the same ~5% fraud rate.
+Without stratification, the test set could by chance end up with noticeably
+fewer fake postings, which would make its estimate noisier.
+
+```{r split-code, eval = FALSE}
+# (from final_project_tuning.R)
+model_data <- jobs %>% select(job_id, fraudulent, all_of(predictor_vars))
+set.seed(231)
+jobs_split <- initial_split(model_data, prop = 0.75, strata = fraudulent)
+jobs_train <- training(jobs_split)
+jobs_folds <- vfold_cv(jobs_train, v = 5, strata = fraudulent)
+```
+
+```{r split-check}
+bind_rows(Training = count(jobs_train, fraudulent),
+          Test = count(jobs_test, fraudulent), .id = "set") %>%
+  pivot_wider(names_from = fraudulent, values_from = n) %>%
+  mutate(Total = Fake + Real, `Fraud rate` = scales::percent(Fake / Total, 0.01)) %>%
+  kable()
+```
+
+## Cross-validation
+
+Each model has **hyperparameters**, settings that are not learned from the
+data but chosen beforehand, such as how many neighbors KNN looks at or how
+deep each boosted tree may grow. To choose them, and to choose between model
+types, I need performance estimates that are not based on the test set (which
+must stay unseen) and not based on the same data the model was trained on
+(which would be overly optimistic).
+
+**k-fold cross-validation** solves this using the training set only. With
+*k* = 5:
+
+1. The training set is divided at random into 5 equally sized **folds**
+   (again stratified, so each fold is ~5% fake).
+2. The model is fit on 4 folds and evaluated on the 5th, held-out fold.
+3. This repeats 5 times, so each fold is held out exactly once.
+4. The 5 scores are averaged. The average is the cross-validated estimate of
+   performance, and their spread gives a standard error.
+
+Every posting in the training set is therefore used for evaluation exactly
+once, and never by a model that was trained on it. For each model type I try
+many hyperparameter combinations (a *grid*), cross-validate every one, and keep
+the combination with the best average score.
+
+## Pre-processing recipe
+
+All models share one **recipe**: a list of pre-processing steps that is
+*learned from the training folds only* and then applied to the held-out fold.
+Because the recipe is re-estimated inside each fold, information from the
+held-out fold cannot leak into training.
+
+```{r recipe}
+jobs_recipe <- read_rds("final_project_results/jobs_recipe.rds")
+jobs_recipe
+```
+
+Step by step:
+
+1. **Log of the counts** (`step_log`): word and link counts are very skewed, so
+   I take `log(x + 1)`.
+2. **Lump rare categories** (`step_other`): industries, functions, countries,
+   and education levels covering under 0.5% of training postings are pooled
+   into `"Other (lumped)"`. This turns, for example, ~130 industries into a few
+   dozen, which keeps the models from learning noise about tiny groups.
+3. **Dummy variables** (`step_dummy`): each categorical variable becomes a set
+   of 0/1 columns, since the models need numeric input.
+4. **Remove zero-variance columns** (`step_zv`), which carry no information.
+5. **Center and scale** (`step_normalize`): every predictor gets mean 0 and
+   SD 1. This is essential for KNN (which measures distances) and for the
+   elastic-net penalty, and harmless for trees.
+6. **Up-sample the fake postings** (`step_upsample`, from the `themis` package):
+   fake postings are re-sampled with replacement until there is one fake for
+   every two real postings (`over_ratio = 0.5`). This keeps the models from
+   simply learning to say "real". Importantly, this step **only runs on the
+   data a model is trained on**. The held-out fold and the test set keep their
+   true 5% fraud rate, so the evaluation reflects real conditions.
+
+After the recipe there are
+`r ncol(bake(prep(jobs_recipe), new_data = NULL)) - 2` predictor columns.
+
+## Choosing a metric
+
+Each posting gets a predicted *probability* of being fake. Turning that into a
+yes/no answer requires a **threshold** (0.5 by default). The two kinds of
+errors then are:
+
+* **Sensitivity** (recall): the share of fake postings that the model catches.
+* **Specificity**: the share of real postings that the model correctly leaves
+  alone.
+
+Moving the threshold trades one for the other. The **ROC curve** plots
+sensitivity against 1 − specificity at every possible threshold, and the
+**area under it (ROC AUC)** summarizes the whole curve in one number. It equals
+the probability that a randomly chosen fake posting gets a higher score than
+a randomly chosen real one. 0.5 is a coin flip and 1 is perfect. Because it
+does not depend on the threshold or on the class balance, ROC AUC is my main
+metric for choosing among models.
+
+I also report **PR AUC** (area under the precision–recall curve). *Precision*
+is the share of flagged postings that are actually fake. With rare positives,
+PR AUC is a harsher measure than ROC AUC: a model that flags many real
+postings will look fine on ROC AUC but poor on PR AUC. A random model's PR AUC
+equals the fraud rate, about 0.05.
+
+# Model Fitting
+
+## The five models
+
+I fit five types of classifiers, from the simplest to the most flexible:
+
+| Model | How it works | Tuned hyperparameters |
+|---|---|---|
+| **Logistic regression** | Models the log-odds of fraud as a linear combination of the predictors. | none (baseline) |
+| **Elastic net** | Logistic regression with a penalty that shrinks coefficients toward zero; a mix of ridge (shrinks) and lasso (can set exactly to zero). | `penalty` (amount of shrinkage, 10<sup>−5</sup> to 10<sup>−0.5</sup>), `mixture` (0 = ridge, 1 = lasso); 8 × 8 grid |
+| **k-nearest neighbors** | Classifies a posting by the share of fake postings among its *k* most similar training postings. | `neighbors` from 5 to 150; 8 values |
+| **Random forest** | Averages 500 decision trees, each grown on a bootstrap sample and allowed to consider only a random subset of predictors at each split. | `mtry` (predictors tried per split, 3–40), `min_n` (minimum node size, 2–40); 5 × 5 grid |
+| **Boosted trees** (XGBoost) | Builds trees one after another, each correcting the errors of the ones before. | `trees` (200–1500), `learn_rate` (10<sup>−2.5</sup> to 10<sup>−0.5</sup>), `tree_depth` (2–8); 4 × 4 × 4 grid |
+
+## The fitting workflow
+
+Every model follows the same steps in `final_project_tuning.R`:
+
+1. Specify the model, marking the hyperparameters to tune with `tune()`.
+2. Combine the model and the shared recipe in a `workflow`.
+3. Build a grid of hyperparameter values with `grid_regular()`.
+4. Run `tune_grid()`, which fits and evaluates every grid point on all 5
+   folds and records ROC AUC, PR AUC, accuracy, sensitivity, and specificity.
+5. Save the results to disk.
+
+For example, the boosted tree model:
+
+```{r bt-code, eval = FALSE}
+# (from final_project_tuning.R)
+bt_wf <- workflow() %>%
+  add_recipe(jobs_recipe) %>%
+  add_model(boost_tree(trees = tune(), learn_rate = tune(),
+                       tree_depth = tune()) %>%
+              set_engine("xgboost") %>%
+              set_mode("classification"))
+
+bt_grid <- grid_regular(trees(range = c(200, 1500)),
+                        learn_rate(range = c(-2.5, -0.5)),
+                        tree_depth(range = c(2, 8)), levels = 4)
+
+bt_res <- tune_grid(bt_wf, jobs_folds, grid = bt_grid,
+                    metrics = metric_set(roc_auc, pr_auc, accuracy,
+                                         sensitivity, specificity))
+```
+
+Altogether this is `r 1 + 64 + 8 + 25 + 64` model configurations × 5 folds
+= `r 5 * (1 + 64 + 8 + 25 + 64)` model fits.
+
+```{r load-results}
+res_dir <- "final_project_results"
+results <- list(
+  "Logistic regression" = read_rds(file.path(res_dir, "log_tune.rds")),
+  "Elastic net"         = read_rds(file.path(res_dir, "en_tune.rds")),
+  "KNN"                 = read_rds(file.path(res_dir, "knn_tune.rds")),
+  "Random forest"       = read_rds(file.path(res_dir, "rf_tune.rds")),
+  "Boosted trees"       = read_rds(file.path(res_dir, "bt_tune.rds"))
+)
+```
+
+## Tuning results
+
+The plots below show cross-validated ROC AUC across each model's grid.
+
+### Elastic net
+
+```{r en-autoplot, fig.height = 4.2}
+autoplot(results[["Elastic net"]], metric = "roc_auc") +
+  labs(title = "Elastic net: cross-validated ROC AUC")
+```
+
+```{r en-best}
+show_best(results[["Elastic net"]], metric = "roc_auc", n = 3) %>%
+  select(penalty, mixture, mean, std_err) %>% kable(digits = 4)
+```
+
+The elastic net does best with a **small penalty**. Once the penalty passes
+about 0.01, performance drops sharply, especially for lasso-like mixtures,
+because the penalty starts removing useful predictors. With so many training
+postings relative to predictors, the model needs little regularization.
+
+### K-nearest neighbors
+
+```{r knn-autoplot, fig.height = 3.6}
+autoplot(results[["KNN"]], metric = "roc_auc") +
+  labs(title = "KNN: cross-validated ROC AUC")
+```
+
+```{r knn-best}
+show_best(results[["KNN"]], metric = "roc_auc", n = 3) %>%
+  select(neighbors, mean, std_err) %>% kable(digits = 4)
+```
+
+KNN improves steadily as *k* grows from 5, since a vote over more neighbors
+is less noisy, and it levels off after about 100 neighbors. The best value is
+at the top of the grid (*k* = 150). Because the curve is flat there, a larger
+*k* would gain little. KNN also struggles here because the predictors are a
+mix of 0/1 dummies and continuous counts, where "distance" is not very
+meaningful.
+
+### Random forest
+
+```{r rf-autoplot, fig.height = 4.2}
+autoplot(results[["Random forest"]], metric = "roc_auc") +
+  labs(title = "Random forest: cross-validated ROC AUC")
+```
+
+```{r rf-best}
+show_best(results[["Random forest"]], metric = "roc_auc", n = 3) %>%
+  select(mtry, min_n, mean, std_err) %>% kable(digits = 4)
+```
+
+The random forest does well across the whole grid (every configuration has a
+cross-validated ROC AUC above 0.97). Very small `mtry` (3 predictors per
+split) is clearly worse: with so few candidates, many splits are forced onto
+weak predictors. From about 12 predictors upward, the differences are in the
+third decimal place. Smaller `min_n` (deeper trees) helps slightly, which is
+typical for random forests, since averaging 500 trees keeps the deep,
+low-bias trees from overfitting.
+
+### Boosted trees
+
+```{r bt-autoplot, fig.height = 5.5, fig.width = 9}
+autoplot(results[["Boosted trees"]], metric = "roc_auc") +
+  labs(title = "Boosted trees: cross-validated ROC AUC")
+```
+
+```{r bt-best}
+show_best(results[["Boosted trees"]], metric = "roc_auc", n = 3) %>%
+  select(trees, learn_rate, tree_depth, mean, std_err) %>% kable(digits = 4)
+```
+
+For boosted trees, the **learning rate** matters most. At the smallest rate
+(0.003), even 1,500 trees are not enough to fit the data, and performance is
+poor. With faster rates, more trees and deeper trees help. The best
+configuration (1,500 trees, depth 8, learning rate ≈ 0.07) sits at the edge of
+the grid for both trees and depth, so a wider grid might gain a little more.
+However, the curves have nearly flattened there.
+
+## Comparing the models
+
+```{r compare}
+best_of <- function(res) {
+  best <- select_best(res, metric = "roc_auc")
+  collect_metrics(res) %>%
+    semi_join(best, by = ".config") %>%
+    select(.metric, mean, std_err)
+}
+
+cv_summary <- imap_dfr(results, ~ best_of(.x) %>% mutate(model = .y))
+
+cv_summary %>%
+  select(model, .metric, mean) %>%
+  pivot_wider(names_from = .metric, values_from = mean) %>%
+  select(Model = model, `ROC AUC` = roc_auc, `PR AUC` = pr_auc,
+         Accuracy = accuracy, Sensitivity = sensitivity, Specificity = specificity) %>%
+  arrange(desc(`ROC AUC`)) %>%
+  kable(digits = 3, caption = "Cross-validated performance of each model's best configuration (training set, 5 folds). Sensitivity and specificity use a 0.5 threshold.")
+```
+
+```{r compare-plot, fig.height = 4}
+cv_summary %>%
+  filter(.metric %in% c("roc_auc", "pr_auc")) %>%
+  mutate(.metric = recode(.metric, roc_auc = "ROC AUC", pr_auc = "PR AUC"),
+         model = fct_reorder(model, mean, .fun = max)) %>%
+  ggplot(aes(x = mean, y = model)) +
+  geom_errorbarh(aes(xmin = mean - 1.96 * std_err, xmax = mean + 1.96 * std_err),
+                 height = 0.25, colour = "grey50") +
+  geom_point(size = 3.5, colour = col_real) +
+  facet_wrap(~ .metric, scales = "free_x") +
+  labs(x = "Cross-validated estimate (± 1.96 SE)", y = NULL,
+       title = "Tree ensembles lead on both metrics")
+```
+
+```{r best-name}
+best_key <- read_rds(file.path(res_dir, "best_name.rds"))
+best_label <- c(log = "Logistic regression", en = "Elastic net", knn = "KNN",
+                rf = "Random forest", bt = "Boosted trees")[[best_key]]
+best_label
+```
+
+The models split into two clear groups. The **tree ensembles** (random forest
+and boosted trees) reach a cross-validated ROC AUC of about 0.98–0.99. The
+**logistic regression, elastic net, and KNN** sit around 0.93–0.94. The gap is
+even bigger on PR AUC (about 0.88–0.89 against 0.53–0.70). For a moderator
+working through flagged postings, the tree models' flags are far more
+trustworthy.
+
+A likely reason is that fraud depends on *combinations* of features, as the
+EDA showed: no logo matters more for a remote job, and salary listings matter
+differently by industry. Trees find such interactions automatically, while a
+logistic regression only adds up separate effects. The elastic net barely
+improves on plain logistic regression because, with ~13,000 training
+postings, overfitting was not the main problem. (Plain logistic regression
+gave warnings that some fitted probabilities were exactly 0 or 1. This
+happens when a rare category, such as a small industry, is entirely real
+postings. It is a further reason to prefer the regularized version.)
+
+Note that at the default 0.5 threshold the tree models have *lower*
+sensitivity than the linear models, while their specificity is much higher.
+The tree models are more cautious about calling a posting fake, but they rank
+postings far better, which is what AUC measures. Section 6.4 shows that the
+threshold can be moved to trade some of that specificity for sensitivity.
+
+The **random forest** (`mtry` = 21, `min_n` = 2, 500 trees) has the highest
+cross-validated ROC AUC and PR AUC, so I select it as the final model. Its
+lead over boosted trees is small, about one to two standard errors, so the
+two are practically tied. Either would be a reasonable choice.
+
+# Performance of the Best Model on the Test Set
+
+The **`r tolower(best_label)`** model had the highest cross-validated ROC AUC.
+I fit it with its best hyperparameters on the **entire training set** and then
+evaluated it, once, on the test set, which no part of the analysis has touched
+until now.
+
+```{r final-fit}
+final_fit <- read_rds(file.path(res_dir, "final_fit.rds"))
+final_wf_fit <- extract_workflow(final_fit)
+test_preds <- collect_predictions(final_fit)
+
+extract_spec_parsnip(final_wf_fit)
+```
+
+## Test-set metrics
+
+```{r test-metrics}
+test_metrics <- collect_metrics(final_fit)
+cv_best <- cv_summary %>% filter(model == best_label)
+
+test_metrics %>%
+  select(.metric, test = .estimate) %>%
+  left_join(cv_best %>% select(.metric, cv = mean), by = ".metric") %>%
+  mutate(.metric = recode(.metric, roc_auc = "ROC AUC", pr_auc = "PR AUC",
+                          accuracy = "Accuracy", sensitivity = "Sensitivity",
+                          specificity = "Specificity")) %>%
+  select(Metric = .metric, `Cross-validation` = cv, `Test set` = test) %>%
+  kable(digits = 3, caption = "Best model: cross-validated vs. test performance (0.5 threshold for accuracy, sensitivity, specificity)")
+```
+
+The test-set results closely match the cross-validation estimates: ROC AUC of
+`r round(filter(test_metrics, .metric == "roc_auc")$.estimate, 3)` and PR AUC of
+`r round(filter(test_metrics, .metric == "pr_auc")$.estimate, 3)`. The model did
+not overfit the training data, and cross-validation gave an honest preview of
+its performance on new postings. In plain terms, if we pick one fake and one
+real posting at random from the test set, the model gives the fake one a
+higher fraud score about `r round(100 * filter(test_metrics, .metric == "roc_auc")$.estimate)`%
+of the time.
+
+The accuracy of `r scales::percent(filter(test_metrics, .metric == "accuracy")$.estimate, 0.1)`
+looks impressive, but recall that always guessing "real" would already score
+about 95%. The more useful numbers are that at the 0.5 threshold the model
+catches `r scales::percent(filter(test_metrics, .metric == "sensitivity")$.estimate, 1)`
+of the scams while wrongly flagging only
+`r scales::percent(1 - filter(test_metrics, .metric == "specificity")$.estimate, 0.1)`
+of real postings.
+
+## ROC and precision–recall curves
+
+```{r curves, fig.height = 4.3, fig.width = 9}
+roc_df <- roc_curve(test_preds, fraudulent, .pred_Fake)
+pr_df  <- pr_curve(test_preds, fraudulent, .pred_Fake)
+test_rate <- mean(test_preds$fraudulent == "Fake")
+
+p_roc <- ggplot(roc_df, aes(1 - specificity, sensitivity)) +
+  geom_abline(linetype = "dashed", colour = "grey60") +
+  geom_path(colour = col_real, linewidth = 1) +
+  coord_equal() +
+  labs(title = "ROC curve (test set)",
+       x = "False positive rate (1 − specificity)", y = "True positive rate (sensitivity)")
+
+p_pr <- ggplot(pr_df, aes(recall, precision)) +
+  geom_hline(yintercept = test_rate, linetype = "dashed", colour = "grey60") +
+  geom_path(colour = col_real, linewidth = 1) +
+  coord_equal() + ylim(0, 1) +
+  labs(title = "Precision–recall curve (test set)",
+       x = "Recall (sensitivity)", y = "Precision")
+
+p_roc + p_pr
+```
+
+The dashed lines show a model that guesses at random. The ROC curve rises
+steeply near the top-left corner: the model catches a large share of scams
+while flagging only a small share of real postings. The precision–recall curve
+shows the same performance from the side of a moderator reviewing flagged
+postings. Even at fairly high recall, most flagged postings really are fake,
+which is far above the `r scales::percent(test_rate, 0.1)` precision of
+random flagging.
+
+## Choosing a decision threshold
+
+The 0.5 threshold is arbitrary. A job board would pick a threshold based on
+how costly each type of mistake is. To avoid tuning on the test set, I chose a
+threshold using the **cross-validated (out-of-fold) predictions on the training
+set**. I considered two rules:
+
+* **F1-optimal**: the threshold that maximizes F1, the harmonic mean of
+  precision and recall, which weighs both kinds of mistakes equally.
+* **85% recall**: the highest threshold that still catches at least 85% of
+  scams in cross-validation. A job board might prefer this rule, since a
+  missed scam can hurt a job seeker, while a false flag only costs a
+  moderator a minute.
+
+```{r threshold}
+oof <- read_rds(file.path(res_dir, "best_oof_preds.rds"))
+
+thresholds <- seq(0.05, 0.95, by = 0.01)
+f1_by_threshold <- map_dfr(thresholds, function(t) {
+  pred <- factor(if_else(oof$.pred_Fake >= t, "Fake", "Real"), levels = c("Fake", "Real"))
+  tibble(threshold = t,
+         f1 = f_meas_vec(oof$fraudulent, pred),
+         precision = precision_vec(oof$fraudulent, pred),
+         recall = recall_vec(oof$fraudulent, pred))
+})
+best_t <- f1_by_threshold$threshold[which.max(f1_by_threshold$f1)]
+# Highest threshold that still catches at least 85% of scams in cross-validation
+recall_t <- max(f1_by_threshold$threshold[f1_by_threshold$recall >= 0.85])
+
+f1_by_threshold %>%
+  pivot_longer(-threshold) %>%
+  ggplot(aes(threshold, value, colour = name)) +
+  geom_vline(xintercept = c(best_t, recall_t), linetype = "dashed", colour = "grey50") +
+  geom_line(linewidth = 1) +
+  scale_colour_manual(values = c(f1 = "#191919", precision = col_real, recall = col_fake),
+                      labels = c(f1 = "F1", precision = "Precision", recall = "Recall")) +
+  labs(x = "Threshold on P(fake)", y = NULL, colour = NULL,
+       title = "Precision, recall and F1 across thresholds (training-set CV predictions)",
+       subtitle = sprintf("Dashed lines: F1-optimal threshold (%.2f) and 85%%-recall threshold (%.2f)",
+                          best_t, recall_t)) +
+  theme(legend.position = "top")
+```
+
+## Confusion matrices
+
+```{r confusion, fig.height = 3.6, fig.width = 9}
+cm_plot <- function(t) {
+  test_preds %>%
+    mutate(pred = factor(if_else(.pred_Fake >= t, "Fake", "Real"), levels = c("Fake", "Real"))) %>%
+    conf_mat(truth = fraudulent, estimate = pred) %>%
+    autoplot(type = "heatmap") +
+    scale_fill_gradient(low = "#f4f8fd", high = col_real) +
+    labs(title = sprintf("Threshold = %.2f", t))
+}
+cm_plot(0.5) + cm_plot(recall_t)
+```
+
+```{r threshold-table}
+thr_metrics <- function(t) {
+  pred <- factor(if_else(test_preds$.pred_Fake >= t, "Fake", "Real"), levels = c("Fake", "Real"))
+  tibble(Threshold = t,
+         `Scams caught (sensitivity)` = sens_vec(test_preds$fraudulent, pred),
+         `Real left alone (specificity)` = spec_vec(test_preds$fraudulent, pred),
+         `Flags that are scams (precision)` = precision_vec(test_preds$fraudulent, pred),
+         F1 = f_meas_vec(test_preds$fraudulent, pred))
+}
+thr_tbl <- bind_rows(thr_metrics(0.5), thr_metrics(best_t), thr_metrics(recall_t)) %>%
+  mutate(Rule = c("Default", "F1-optimal (CV)", "85% recall (CV)"), .before = 1)
+kable(thr_tbl, digits = 3, caption = "Test-set performance under three threshold rules")
+```
+
+The F1-optimal threshold (`r best_t`) is almost the same as the default, so
+the default is already a good balanced choice for this model. Lowering the
+threshold to `r recall_t` shows the trade-off clearly. The model now catches
+`r scales::percent(thr_tbl[[3]][3], 1)` of the scams in the test set,
+compared with `r scales::percent(thr_tbl[[3]][1], 1)` at 0.5, while still
+leaving `r scales::percent(thr_tbl[[4]][3], 0.1)` of real postings alone. The
+cost is precision: about `r scales::percent(thr_tbl[[5]][3], 1)` of flagged
+postings are actually fake, down from `r scales::percent(thr_tbl[[5]][1], 1)`.
+For a human-review queue, that is still a very manageable rate of false
+alarms. Because both thresholds were chosen on the training data, these
+test numbers are honest estimates.
+
+## What drives the predictions?
+
+```{r importance, fig.height = 5.5}
+fitted_model <- extract_fit_engine(final_wf_fit)
+
+importance_tbl <- if (best_key == "rf") {
+  enframe(fitted_model$variable.importance, "feature", "importance")
+} else if (best_key == "bt") {
+  xgboost::xgb.importance(model = fitted_model) %>%
+    as_tibble() %>% select(feature = Feature, importance = Gain)
+} else {
+  tidy(final_wf_fit) %>% filter(term != "(Intercept)") %>%
+    transmute(feature = term, importance = abs(estimate))
+}
+
+importance_tbl %>%
+  slice_max(importance, n = 20) %>%
+  ggplot(aes(x = importance, y = reorder(feature, importance))) +
+  geom_col(fill = col_real, width = 0.7) +
+  labs(x = "Importance", y = NULL,
+       title = sprintf("%s: top 20 predictors", best_label))
+```
+
+Importance here is the total decrease in Gini impurity from splits on each
+predictor, averaged over the 500 trees. The ranking matches the EDA. The
+**company profile** dominates, both its length and whether it exists, followed
+by the **company logo**. A posting's investment in describing a real company
+is the strongest sign that it is legitimate. Next come the lengths of the
+other text fields, the **Oil & Energy** industry, a **US** location, and the
+**"data entry"** and **"earn"** keywords.
+
+One caveat: impurity importance tends to favor continuous predictors such as
+word counts, which offer many possible split points, over 0/1 dummies. So the
+length variables may be somewhat overstated relative to the indicators.
+
+## Direction of the effects (elastic net)
+
+Tree-based importance shows *which* predictors matter but not *in which
+direction*. The tuned elastic net, fit on the full training set, gives signed
+coefficients. Because the predictors are standardized, the coefficients are
+comparable: a positive coefficient raises the predicted odds of fraud.
+
+```{r en-coefs, fig.height = 6}
+read_rds(file.path(res_dir, "en_coefs.rds")) %>%
+  filter(term != "(Intercept)", estimate != 0) %>%
+  # tidymodels models P(second level) = P(Real), so flip the sign to get P(Fake)
+  mutate(effect = -estimate) %>%
+  slice_max(abs(effect), n = 20) %>%
+  mutate(direction = if_else(effect > 0, "Raises fraud risk", "Lowers fraud risk")) %>%
+  ggplot(aes(x = effect, y = reorder(term, effect), fill = direction)) +
+  geom_col(width = 0.7) +
+  geom_vline(xintercept = 0, colour = "grey40") +
+  scale_fill_manual(values = c("Raises fraud risk" = col_fake, "Lowers fraud risk" = col_real)) +
+  labs(x = "Coefficient on the log-odds of fraud (per SD)", y = NULL, fill = NULL,
+       title = "Elastic net: 20 largest coefficients") +
+  theme(legend.position = "top")
+```
+
+The elastic net tells a consistent story, with directions:
+
+* **Lowers fraud risk:** having a company profile and logo, longer
+  requirements, the computer software, internet, and education industries,
+  and postings located in Greece, the UK, or Germany.
+* **Raises fraud risk:** a US location, the Oil & Energy industry, the
+  engineering function, requiring only a high-school education, the word
+  "earn", and listing a salary or an email address.
+
+Two coefficients look surprising at first: having a requirements section and
+having a department are both associated with *more* fraud. These are partial
+effects, holding the other predictors fixed. Given the length of the
+requirements text (which lowers risk), merely having a short requirements
+section is a mild warning sign. Coefficients of correlated predictors like
+these should be read together, not one at a time.
+
+# Conclusion
+
+**Can fraudulent job postings be detected automatically?** In this data, yes,
+quite well. A random forest built on simple, hand-engineered features reached
+a test ROC AUC of `r round(filter(test_metrics, .metric == "roc_auc")$.estimate, 3)`
+and a PR AUC of `r round(filter(test_metrics, .metric == "pr_auc")$.estimate, 3)`.
+At a threshold chosen without looking at the test set, it catches about
+`r scales::percent(thr_tbl[[3]][3], 1)` of scams while flagging only about
+`r scales::percent(1 - thr_tbl[[4]][3], 0.1)` of legitimate postings. The cross-validated and test results agree closely,
+so I expect this performance to hold on new postings from the same source.
+
+**How did the models compare?** The two tree ensembles were clearly the best,
+and the random forest edged out boosted trees by a statistically
+insignificant margin. Logistic regression, elastic net, and KNN were
+respectable on ROC AUC (≈ 0.93–0.94) but much weaker on PR AUC. Their flags
+would contain many more false alarms. KNN was the weakest overall, as
+expected given its many 0/1 dummy predictors, for which distance is not very
+meaningful.
+
+**What surprised me?**
+
+* *How far simple features go.* I expected to need real natural language
+  processing. Instead, word counts, presence flags, and eight keywords were
+  enough for a ROC AUC near 0.99. The single most useful signal is simply
+  whether the company bothered to describe itself.
+* *Random forest beating boosting.* Boosted trees often win on tabular data.
+  Here the two were essentially tied, and the random forest needed far less
+  tuning: it was strong across its entire grid, while boosting was sensitive
+  to the learning rate.
+* *Not all missing information is suspicious.* Missing company information
+  is a strong red flag, but fake postings are *more* likely to list a salary,
+  presumably as bait.
+* *Elastic net ≈ logistic regression.* With ~13,000 training postings and
+  ~100 predictors, regularization had little to fix.
+
+**What do the models say about fraud?** The warning signs are, roughly in
+order: no company profile, no company logo, short postings, the Oil & Energy
+and accounting/administrative niches, a US or Australian location, and
+"get-rich-quick" language such as *data entry*, *earn*, and *work from home*.
+A remote job with no logo and no screening questions is fake about one time
+in four.
+
+**Limitations.**
+
+* The data comes from a single job board in 2012–2014. Scams have changed
+  since then, and some patterns, such as the country effects, probably
+  reflect who used that site rather than anything universal.
+* The labels were assigned by people, so some scams were likely missed and
+  labeled real, which would make the model look slightly worse than it is.
+* The keyword list was chosen by hand. A scammer who avoids these words, or
+  who copies a real company's profile, would be harder to catch.
+
+**Next steps.**
+
+1. **Richer text features.** Use TF-IDF or sentence embeddings of the
+   description and requirements, letting the data choose the informative
+   words instead of a hand-picked list.
+2. **Tune for the right objective.** Select hyperparameters by PR AUC, or by
+   a cost-weighted metric that reflects how much more a missed scam costs
+   than a false alarm.
+3. **Widen the boosted-tree grid**, since the best configuration sat at its
+   edge, and try stacking the random forest and boosted trees together.
+4. **Test on newer data.** The real question for deployment is whether a
+   model trained on 2012–2014 postings still works on recent ones. A
+   time-based split would be a more realistic evaluation than a random one.
+
+Overall, a job board could use a model like this to route a small, high-risk
+fraction of new postings to human review, catching most scams before job
+seekers ever see them.
+
+# References
+
+* Vidros, S., Kolias, C., Kambourakis, G., & Akoglu, L. (2017). Automatic
+  Detection of Online Recruitment Frauds: Characteristics, Methods, and a
+  Public Dataset. *Future Internet*, 9(1), 6.
+* Bansal, S. *Real / Fake Job Posting Prediction* (Kaggle dataset).
+  <https://www.kaggle.com/datasets/shivamb/real-or-fake-fake-jobposting-prediction>
+* Kuhn, M., & Silge, J. *Tidy Modeling with R*. <https://www.tmwr.org/>
